@@ -1,0 +1,6 @@
+[submodule "lib/finger_assignment"]
+	path = lib/finger_assignment
+	url = https://github.com/marcomusy/pianoplayer
+[submodule "lib/piano_fingering"]
+	path = lib/piano_fingering
+	url = git@github.com:lavancig/Automatic-Piano-Fingering.git

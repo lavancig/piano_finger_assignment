@@ -1,0 +1,6 @@
+[submodule "finger_assignment"]
+	path = finger_assignment
+	url = git@github.com:marcomusy/pianoplayer.git
+[submodule "submodule/finger_assignment"]
+	path = submodule/finger_assignment
+	url = git@github.com:marcomusy/pianoplayer.git

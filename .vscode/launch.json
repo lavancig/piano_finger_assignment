@@ -7,7 +7,7 @@
             "request": "launch",
             "program": "${workspaceFolder}/piano_visualizer.py",
             "args": [
-                "${workspaceFolder}/Comptine d'un autre été_Yann Tiersen_381384_updated.json"
+                // "${workspaceFolder}/data/Comptine d'un autre été_Yann Tiersen_381384_updated.json"
             ],
             "console": "integratedTerminal",
             "justMyCode": true,

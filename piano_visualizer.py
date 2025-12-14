@@ -56,8 +56,6 @@ RIGHT_HAND_COLOR = (255, 130, 130)  # Red/pink for right hand
 LEFT_HAND_KEY = (80, 140, 200)      # Darker blue for keys
 RIGHT_HAND_KEY = (200, 100, 100)    # Darker red for keys
 SELECTION_COLOR = (255, 255, 100)   # Yellow for selection
-DIVIDER_COLOR = (50, 255, 50)       # Green for hand divider line
-DIVIDER_HOVER = (100, 255, 100)     # Lighter green when hovering
 
 # Menu bar settings
 MENU_HEIGHT = 30
@@ -402,8 +400,6 @@ class PianoVisualizer:
         # Initialize metadata before loading file
         self.note_hand_overrides = {}
         self.note_finger_assignments = {}
-        self.divider_keyframes = [(0, 60)]
-        self.divider_midi = 60
         
         if file_path and Path(file_path).exists():
             self.load_file(file_path)
@@ -453,6 +449,23 @@ class PianoVisualizer:
         self.drag_current_pos = None
         self.selected_notes = []  # List of selected note objects
         
+        # Note dragging
+        self.dragging_note = None
+        self.drag_offset_x = 0
+        self.drag_offset_y = 0
+        self.original_note_time = 0
+        self.original_note_midi = 0
+        
+        # Note duration editing
+        self.resizing_note = None
+        self.resize_edge = None  # 'right' edge
+        self.original_note_duration = 0
+        
+        # Undo/Redo stacks
+        self.undo_stack = []
+        self.redo_stack = []
+        self.max_undo_levels = 50
+        
         # Progress tracking for background operations
         self.progress_message = None
         self.progress_percent = 0
@@ -477,6 +490,11 @@ class PianoVisualizer:
         
         Converts to MusicXML internally, then parses into Note objects.
         """
+        from src.midi_loader import load_midi
+        from src.musicxml_loader import load_musicxml
+        from src.json_loader import load_pianovision_json
+        from src.musicxml_parser import parse_musicxml_to_notes
+        
         self.current_file_path = file_path
         file_path_obj = Path(file_path)
         file_ext = file_path_obj.suffix.lower()
@@ -485,203 +503,64 @@ class PianoVisualizer:
         print(f"Loading file: {file_path_obj.name}")
         print(f"{'='*60}")
         
-        # Step 1: Convert to MusicXML (music21 Score) based on file type
+        # Step 1: Load file based on file type
         score = None
+        raw_notes = None
         
         if file_ext == '.mid' or file_ext == '.midi':
-            print("Format: MIDI → Converting to MusicXML...")
-            score = midi_to_musicxml(file_path)
+            # MIDI files are loaded with exact timings (no quantization)
+            raw_notes, tempo_bpm = load_midi(file_path)
+            if not raw_notes:
+                print("⚠️ Failed to load MIDI file")
+                return
             
         elif file_ext in ['.xml', '.musicxml', '.mxl']:
-            print("Format: MusicXML → Loading directly...")
-            try:
-                from music21 import converter
-                score = converter.parse(file_path)
-            except ImportError:
-                print("⚠️ music21 library not available. Install with: pip install music21")
-                return
-            except Exception as e:
-                print(f"⚠️ Error loading MusicXML: {e}")
-                return
+            score = load_musicxml(file_path)
                 
         elif file_ext == '.json':
-            print("Format: Pianovision JSON → Converting to MusicXML...")
-            try:
-                with open(file_path, 'r', encoding='utf-8') as f:
-                    json_data = json.load(f)
-                
-                # Load metadata from JSON
-                if 'dividerKeyframes' in json_data:
-                    self.divider_keyframes = [(kf['time'], kf['midi']) for kf in json_data['dividerKeyframes']]
-                    self.divider_keyframes.sort(key=lambda x: x[0])
-                    if self.divider_keyframes:
-                        self.divider_midi = self.divider_keyframes[0][1]
-                elif 'handDivider' in json_data:
-                    self.divider_midi = json_data['handDivider']
-                    self.divider_keyframes = [(0, self.divider_midi)]
-                else:
-                    self.divider_midi = 60
-                    self.divider_keyframes = [(0, 60)]
-                
-                if 'noteHandOverrides' in json_data:
-                    self.note_hand_overrides = {}
-                    for key_str, hand in json_data['noteHandOverrides'].items():
-                        midi, time = key_str.split(',')
-                        self.note_hand_overrides[(int(midi), float(time))] = hand
-                else:
-                    self.note_hand_overrides = {}
-                
-                if 'noteFingerAssignments' in json_data:
-                    self.note_finger_assignments = {}
-                    for key_str, finger in json_data['noteFingerAssignments'].items():
-                        midi, time = key_str.split(',')
-                        self.note_finger_assignments[(int(midi), float(time))] = finger
-                else:
-                    self.note_finger_assignments = {}
-                
-                score = pianovision_json_to_musicxml(json_data)
-                
-            except Exception as e:
-                print(f"⚠️ Error loading JSON file: {e}")
-                traceback.print_exc()
-                return
+            score, self.note_hand_overrides, self.note_finger_assignments = load_pianovision_json(file_path)
         else:
             print(f"⚠️ Unsupported file format: {file_ext}")
             print("Supported formats: .mid, .midi, .xml, .musicxml, .mxl, .json")
             return
         
-        if not score:
-            print("⚠️ Failed to load file")
-            return
-        
-        # Store the MusicXML score for later export
-        self.musicxml_score = score
-        
-        # Step 2: Parse MusicXML into Note objects
-        print("Parsing notes from MusicXML...")
-        self.notes = []
-        
+        # Step 2: Convert to Note objects
         try:
-            # Get tempo once for efficiency
-            tempo_bpm = 120
-            tempo_mark = score.flatten().getElementsByClass('MetronomeMark')
-            if tempo_mark:
-                tempo_bpm = tempo_mark[0].number
-            seconds_per_quarter = 60.0 / tempo_bpm
-            
-            # Build a map of (midi, time) -> hand from parts/staves
-            parts = score.parts
-            staff_hand_map = {}  # Temporary map to track which staff each note comes from
-            
-            # Process each part to determine which hand it represents
-            for part_idx, part in enumerate(parts):
-                # Heuristic: check clef (treble=right, bass=left) or use order
-                hand = 'right'
-                clefs = part.flatten().getElementsByClass('Clef')
-                if clefs:
-                    clef_name = clefs[0].name.lower()
-                    if 'bass' in clef_name:
-                        hand = 'left'
-                    elif 'treble' in clef_name:
-                        hand = 'right'
-                elif part_idx > 0:  # If no clef, second part is typically left hand
-                    hand = 'left'
+            if raw_notes:
+                # MIDI: Direct conversion from raw notes (exact timings)
+                self.notes = []
+                for note_data in raw_notes:
+                    note = Note(
+                        midi=note_data['midi'],
+                        time=note_data['time'],
+                        duration=note_data['duration'],
+                        velocity=note_data['velocity'],
+                        hand=None,
+                        finger=None
+                    )
+                    self.notes.append(note)
                 
-                # Store in temporary map with exact time values
-                for element in part.flatten().notes:
-                    time_seconds = element.offset * seconds_per_quarter
-                    if element.isNote:
-                        midi = element.pitch.midi
-                        staff_hand_map[(midi, time_seconds)] = hand
-                    elif element.isChord:
-                        for pitch in element.pitches:
-                            midi = pitch.midi
-                            staff_hand_map[(midi, time_seconds)] = hand
+                # No score for MIDI files loaded with exact timings
+                self.musicxml_score = None
+                print(f"{'='*60}\n")
+                
+            else:
+                # MusicXML/JSON: Parse through music21
+                if not score:
+                    print("⚠️ Failed to load file")
+                    return
+                
+                # Store the MusicXML score for later export
+                self.musicxml_score = score
+                
+                # Parse MusicXML into Note objects
+                self.notes, self.note_hand_overrides, self.note_finger_assignments = parse_musicxml_to_notes(
+                    score, 
+                    Note,
+                    self.note_hand_overrides,
+                    self.note_finger_assignments
+                )
             
-            # Collect all notes, handling ties
-            raw_notes = []
-            
-            for element in score.flatten().notes:
-                # Convert offset and duration from quarter notes to seconds
-                time_seconds = element.offset * seconds_per_quarter
-                duration_seconds = element.quarterLength * seconds_per_quarter
-                velocity = element.volume.velocity / 127.0 if element.volume.velocity else 0.8
-                
-                if element.isNote:
-                    midi = element.pitch.midi
-                    tie_type = element.tie.type if element.tie else None
-                    
-                    raw_notes.append({
-                        'midi': midi,
-                        'time': time_seconds,
-                        'duration': duration_seconds,
-                        'velocity': velocity,
-                        'tie': tie_type
-                    })
-                
-                elif element.isChord:
-                    # Handle chords - create a separate note for each pitch
-                    for pitch in element.pitches:
-                        midi = pitch.midi
-                        # Check if this pitch has a tie
-                        tie_type = None
-                        for p in element.pitches:
-                            if p.midi == midi and hasattr(p, 'tie') and p.tie:
-                                tie_type = p.tie.type
-                                break
-                        
-                        raw_notes.append({
-                            'midi': midi,
-                            'time': time_seconds,
-                            'duration': duration_seconds,
-                            'velocity': velocity,
-                            'tie': tie_type
-                        })
-            
-            # Merge tied notes
-            i = 0
-            while i < len(raw_notes):
-                note = raw_notes[i]
-                
-                # If this note has a 'start' or 'continue' tie, look for continuation
-                if note['tie'] in ['start', 'continue']:
-                    # Find all subsequent tied notes with same MIDI
-                    total_duration = note['duration']
-                    j = i + 1
-                    
-                    while j < len(raw_notes):
-                        next_note = raw_notes[j]
-                        # Check if it's the same pitch and continues the tie
-                        if (next_note['midi'] == note['midi'] and 
-                            abs(next_note['time'] - (note['time'] + total_duration)) < 0.01 and
-                            next_note['tie'] in ['continue', 'stop']):
-                            total_duration += next_note['duration']
-                            raw_notes.pop(j)
-                            if next_note['tie'] == 'stop':
-                                break
-                        else:
-                            j += 1
-                    
-                    note['duration'] = total_duration
-                    note['tie'] = None
-                
-                # Store hand assignment from staff if it was in the map
-                note_key = (note['midi'], note['time'])
-                if note_key in staff_hand_map:
-                    self.note_hand_overrides[note_key] = staff_hand_map[note_key]
-                
-                finger = self.note_finger_assignments.get(note_key)
-                
-                self.notes.append(Note(note['midi'], note['time'], note['duration'], 
-                                      note['velocity'], None, finger))
-                i += 1
-            
-            # Sort notes by time
-            self.notes.sort(key=lambda n: n.time)
-            
-            print(f"✓ Loaded {len(self.notes)} notes")
-            if self.notes:
-                print(f"  Duration: {self.notes[-1].time + self.notes[-1].duration:.2f} seconds")
             print(f"{'='*60}\n")
             
             # Update window title
@@ -691,41 +570,70 @@ class PianoVisualizer:
             print(f"⚠️ Error parsing MusicXML: {e}")
             traceback.print_exc()
     
-    def get_divider_at_time(self, time):
-        """Get the divider MIDI position at a specific time (step function - stays at keyframe until next one is reached)."""
-        if not self.divider_keyframes:
-            return 60
-        
-        # Find the most recent keyframe at or before current time
-        current_midi = self.divider_keyframes[0][1]
-        
-        for kf_time, kf_midi in self.divider_keyframes:
-            if time >= kf_time:
-                current_midi = kf_midi
-            else:
-                break
-        
-        return current_midi
+    def save_state(self, action_name):
+        """Save current state for undo."""
+        import copy
+        state = {
+            'action': action_name,
+            'notes': copy.deepcopy([(n.midi, n.time, n.duration, n.velocity, n.hand, n.finger) for n in self.notes]),
+            'hand_overrides': copy.deepcopy(self.note_hand_overrides),
+            'finger_assignments': copy.deepcopy(self.note_finger_assignments)
+        }
+        self.undo_stack.append(state)
+        if len(self.undo_stack) > self.max_undo_levels:
+            self.undo_stack.pop(0)
+        # Clear redo stack when new action is performed
+        self.redo_stack.clear()
     
-    def update_divider_position(self):
-        """Update the divider position based on current playback time."""
-        # Update divider to follow keyframes unless actively dragging a keyframe
-        if self.dragging_keyframe is None:
-            self.divider_midi = self.get_divider_at_time(self.current_time)
-    
-    def add_divider_keyframe(self, time, midi):
-        """Add or update a divider keyframe at the specified time."""
-        # Check if keyframe exists at this time (within 0.1s tolerance)
-        for i, (kf_time, kf_midi) in enumerate(self.divider_keyframes):
-            if abs(kf_time - time) < 0.1:
-                # Update existing keyframe
-                self.divider_keyframes[i] = (time, midi)
-                self.divider_keyframes.sort(key=lambda x: x[0])
-                return
+    def undo(self):
+        """Undo the last action."""
+        if not self.undo_stack:
+            print("Nothing to undo")
+            return
         
-        # Add new keyframe
-        self.divider_keyframes.append((time, midi))
-        self.divider_keyframes.sort(key=lambda x: x[0])
+        # Save current state to redo stack
+        import copy
+        current_state = {
+            'action': 'redo_point',
+            'notes': copy.deepcopy([(n.midi, n.time, n.duration, n.velocity, n.hand, n.finger) for n in self.notes]),
+            'hand_overrides': copy.deepcopy(self.note_hand_overrides),
+            'finger_assignments': copy.deepcopy(self.note_finger_assignments)
+        }
+        self.redo_stack.append(current_state)
+        
+        # Restore previous state
+        state = self.undo_stack.pop()
+        self.notes = [Note(midi, time, duration, velocity, hand, finger) 
+                      for midi, time, duration, velocity, hand, finger in state['notes']]
+        self.note_hand_overrides = state['hand_overrides']
+        self.note_finger_assignments = state['finger_assignments']
+        
+        print(f"Undid: {state['action']}")
+    
+    def redo(self):
+        """Redo the last undone action."""
+        if not self.redo_stack:
+            print("Nothing to redo")
+            return
+        
+        # Save current state to undo stack
+        import copy
+        current_state = {
+            'action': 'undo_point',
+            'notes': copy.deepcopy([(n.midi, n.time, n.duration, n.velocity, n.hand, n.finger) for n in self.notes]),
+            'hand_overrides': copy.deepcopy(self.note_hand_overrides),
+            'finger_assignments': copy.deepcopy(self.note_finger_assignments)
+        }
+        self.undo_stack.append(current_state)
+        
+        # Restore redo state
+        state = self.redo_stack.pop()
+        self.notes = [Note(midi, time, duration, velocity, hand, finger) 
+                      for midi, time, duration, velocity, hand, finger in state['notes']]
+        self.note_hand_overrides = state['hand_overrides']
+        self.note_finger_assignments = state['finger_assignments']
+        
+        print(f"Redid action")
     
     def get_note_hand(self, note):
         """Get the hand assignment for a note (considering overrides)."""
@@ -748,21 +656,13 @@ class PianoVisualizer:
         for midi in range(self.min_midi, self.max_midi + 1):
             y = CONTENT_Y_OFFSET + (self.max_midi - midi) * self.key_height
             
-            # Determine key color based on divider line
+            # Determine key color
             if midi in self.active_notes:
                 color = NOTE_ACTIVE_COLOR
-            elif midi > self.divider_midi:
-                # Right hand side (above the divider line)
-                if is_black_key(midi):
-                    color = (100, 50, 50)  # Darker red for black keys
-                else:
-                    color = (220, 150, 150)  # Light red for white keys
+            elif is_black_key(midi):
+                color = (60, 60, 60)  # Dark gray for black keys
             else:
-                # Left hand side (at or below the divider line)
-                if is_black_key(midi):
-                    color = (40, 60, 100)  # Darker blue for black keys
-                else:
-                    color = (150, 180, 220)  # Light blue for white keys
+                color = (200, 200, 200)  # Light gray for white keys
             
             # Draw key
             pygame.draw.rect(self.screen, color, 
@@ -770,9 +670,7 @@ class PianoVisualizer:
             
             # Draw note name for all keys
             note_name = midi_to_note_name(midi)
-            text_color = BLACK if color in [NOTE_ACTIVE_COLOR] or midi > self.divider_midi else WHITE
-            if midi <= self.divider_midi and not is_black_key(midi):
-                text_color = BLACK
+            text_color = BLACK if color == NOTE_ACTIVE_COLOR else (BLACK if not is_black_key(midi) else WHITE)
             text = self.font.render(note_name, True, text_color)
             # Center text vertically in the key
             text_rect = text.get_rect()
@@ -907,9 +805,11 @@ class PianoVisualizer:
     def draw_info(self):
         """Draw playback info."""
         if self.selected_notes:
-            info_text = f"SELECTED: {len(self.selected_notes)} notes | L: Left hand | R: Right hand | D: Clear overrides | ESC: Deselect"
+            info_text = f"SELECTED: {len(self.selected_notes)} notes | L: Left | R: Right | D: Clear | 1-5: Finger | DELETE: Remove | Drag: Move | Right edge: Resize | Ctrl+Z: Undo"
         else:
-            info_text = f"Time: {self.current_time:.2f}s | Speed: {self.scroll_speed} px/s | Drag to select notes for bulk hand assignment"
+            undo_info = f"Undo: {len(self.undo_stack)}" if self.undo_stack else ""
+            redo_info = f"Redo: {len(self.redo_stack)}" if self.redo_stack else ""
+            info_text = f"Time: {self.current_time:.2f}s | Drag notes or right edge to resize | Ctrl+Z/Y: Undo/Redo | {undo_info} {redo_info}".strip()
         text = self.title_font.render(info_text, True, WHITE)
         self.screen.blit(text, (TIMELINE_X + 10, SCREEN_HEIGHT - 25))
     
@@ -1131,8 +1031,6 @@ class PianoVisualizer:
             ("---", None),  # Separator
             ("Save", self.save_file),
             ("Save As...", self.save_file_as),
-            ("Export as MusicXML...", self.export_as_musicxml),
-            ("Export as JSON...", self.export_as_json),
             ("---", None),  # Separator
             ("Auto-Assign Fingers", self.auto_assign_fingers),
         ]
@@ -1177,18 +1075,12 @@ class PianoVisualizer:
             ("---", None),  # Separator
             ("Save", self.save_file),
             ("Save As...", self.save_file_as),
-            ("Export as MusicXML...", self.export_as_musicxml),
-            ("Export as JSON...", self.export_as_json),
             ("---", None),  # Separator
             ("Auto-Assign Fingers", self.auto_assign_fingers),
         ]
         
         for i, (label, action) in enumerate(menu_items):
             if label == "---":
-                # Draw separator
-                sep_y = dropdown_y + i * 30 + 15
-                pygame.draw.line(self.screen, MENU_BORDER, 
-                               (dropdown_x + 5, sep_y), (dropdown_x + DROPDOWN_WIDTH - 5, sep_y), 1)
                 continue
             item_rect = pygame.Rect(dropdown_x, dropdown_y + i * 30, DROPDOWN_WIDTH, 30)
             if item_rect.collidepoint(pos):
@@ -1240,7 +1132,7 @@ class PianoVisualizer:
             title="Save Music File",
             filetypes=[
                 ("MusicXML files", "*.musicxml"),
-                ("JSON files", "*.json"),
+                ("PianoVision JSON files", "*.json"),
                 ("All files", "*.*")
             ],
             defaultextension=".musicxml",
@@ -1284,10 +1176,16 @@ class PianoVisualizer:
         """Export current notes as MusicXML file."""
         try:
             # Always create a fresh score with proper quantization to avoid duration issues
-            from music21 import stream, note as m21note, tempo, layout, clef
+            from music21 import stream, note as m21note, tempo, layout, clef, metadata
             from fractions import Fraction
             
             score = stream.Score()
+            
+            # Add metadata from file name
+            file_name = Path(file_path).stem if file_path else "Untitled"
+            score.metadata = metadata.Metadata()
+            score.metadata.title = file_name
+            score.metadata.composer = "Unknown"
             
             # Create two parts (staves) for piano - right hand (treble) and left hand (bass)
             right_hand_part = stream.Part()
@@ -1324,6 +1222,14 @@ class PianoVisualizer:
                 n.quarterLength = duration_quarters
                 n.volume.velocity = int(note_obj.velocity * 127)
                 
+                # Add fingering if assigned
+                note_key = (note_obj.midi, note_obj.time)
+                if note_key in self.note_finger_assignments:
+                    from music21 import articulations
+                    finger_num = self.note_finger_assignments[note_key]
+                    fingering = articulations.Fingering(finger_num)
+                    n.articulations.append(fingering)
+                
                 # Determine which staff based on hand assignment
                 hand = self.get_note_hand(note_obj)
                 if hand == 'right':
@@ -1351,94 +1257,98 @@ class PianoVisualizer:
             traceback.print_exc()
     
     def export_json(self, file_path):
-        """Export current notes as pianovision JSON file."""
+        """Export current notes as pianovision JSON file.
+        
+        Strategy: Always work with MusicXML internally.
+        1. Create a fresh MusicXML score from current state
+        2. Convert that MusicXML to JSON using musicxml_to_pianovision_json
+        This ensures consistency between MusicXML and JSON exports.
+        """
         try:
-            # Use the musicxml_to_pianovision_json function if we have a score
-            if self.musicxml_score:
-                data = musicxml_to_pianovision_json(
-                    self.musicxml_score,
-                    self.divider_keyframes,
-                    self.note_hand_overrides,
-                    self.note_finger_assignments
-                )
-            else:
-                # Create JSON from current notes
-                note_overrides_str = {}
-                for (midi, time), hand in self.note_hand_overrides.items():
-                    key = f"{midi},{time}"
-                    note_overrides_str[key] = hand
+            # Step 1: Create a fresh MusicXML score with current state
+            from music21 import stream, note as m21note, tempo, layout, clef, articulations, metadata
+            
+            score = stream.Score()
+            
+            # Add metadata from file name
+            file_name = Path(file_path).stem if file_path else "Untitled"
+            score.metadata = metadata.Metadata()
+            score.metadata.title = file_name
+            score.metadata.composer = "Unknown"
+            
+            # Create two parts (staves) for piano
+            right_hand_part = stream.Part()
+            right_hand_part.partName = "Piano Right Hand"
+            right_hand_part.insert(0, clef.TrebleClef())
+            
+            left_hand_part = stream.Part()
+            left_hand_part.partName = "Piano Left Hand"
+            left_hand_part.insert(0, clef.BassClef())
+            
+            # Sort notes by time
+            sorted_notes = sorted(self.notes, key=lambda n: n.time)
+            
+            # Assume 120 BPM for conversion
+            tempo_bpm = 120
+            seconds_per_quarter = 60.0 / tempo_bpm
+            
+            def quantize_to_64th(value):
+                return round(value * 64) / 64
+            
+            # Build notes with hand and finger information
+            for note_obj in sorted_notes:
+                n = m21note.Note(note_obj.midi)
+                offset_quarters = quantize_to_64th(note_obj.time / seconds_per_quarter)
+                duration_quarters = quantize_to_64th(note_obj.duration / seconds_per_quarter)
                 
-                finger_assignments_str = {}
-                for (midi, time), finger in self.note_finger_assignments.items():
-                    key = f"{midi},{time}"
-                    finger_assignments_str[key] = finger
+                if duration_quarters < 0.015625:
+                    duration_quarters = 0.015625
                 
-                divider_kf_list = [{"time": time, "midi": midi} for time, midi in self.divider_keyframes]
+                n.quarterLength = duration_quarters
+                n.volume.velocity = int(note_obj.velocity * 127)
                 
-                data = {
-                    "dividerKeyframes": divider_kf_list,
-                    "noteHandOverrides": note_overrides_str,
-                    "noteFingerAssignments": finger_assignments_str,
-                    "supportingTracks": [
-                        {
-                            "notes": [
-                                {
-                                    "midi": note.midi,
-                                    "time": note.time,
-                                    "velocity": note.velocity,
-                                    "duration": note.duration,
-                                    "hand": self.get_note_hand(note),
-                                    "finger": self.note_finger_assignments.get((note.midi, note.time))
-                                }
-                                for note in self.notes
-                            ]
-                        }
-                    ]
-                }
+                # Add fingering if assigned
+                note_key = (note_obj.midi, note_obj.time)
+                if note_key in self.note_finger_assignments:
+                    finger_num = self.note_finger_assignments[note_key]
+                    fingering = articulations.Fingering(finger_num)
+                    n.articulations.append(fingering)
+                
+                # Determine which staff based on hand assignment
+                hand = self.get_note_hand(note_obj)
+                if hand == 'right':
+                    right_hand_part.insert(offset_quarters, n)
+                else:
+                    left_hand_part.insert(offset_quarters, n)
+            
+            # Add parts to score
+            score.append(right_hand_part)
+            score.append(left_hand_part)
+            score.insert(0, tempo.MetronomeMark(number=tempo_bpm))
+            
+            # Create piano staff group
+            sg = layout.StaffGroup([right_hand_part, left_hand_part], name='Piano', symbol='brace')
+            score.insert(0, sg)
+            
+            # Step 2: Convert MusicXML score to JSON format
+            data = musicxml_to_pianovision_json(
+                score,
+                note_hand_overrides=self.note_hand_overrides,
+                note_finger_assignments=self.note_finger_assignments
+            )
+            
+            # Debug output
+            print(f"  Exporting {len(data.get('noteHandOverrides', {}))} hand overrides")
+            print(f"  Exporting {len(data.get('noteFingerAssignments', {}))} finger assignments")
             
             with open(file_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2)
+            
+            print(f"  ✓ JSON export complete")
                 
         except Exception as e:
             print(f"⚠️ Error exporting JSON: {e}")
             traceback.print_exc()
-    
-    def export_as_musicxml(self):
-        """Export as MusicXML through file dialog."""
-        self.playing = False
-        file_path = filedialog.asksaveasfilename(
-            title="Export as MusicXML",
-            filetypes=[
-                ("MusicXML files", "*.musicxml"),
-                ("Compressed MusicXML", "*.mxl"),
-                ("All files", "*.*")
-            ],
-            defaultextension=".musicxml",
-            initialdir=Path(self.current_file_path).parent if self.current_file_path else None
-        )
-        
-        if file_path:
-            self.export_musicxml(file_path)
-        
-        self.menu_open = None
-    
-    def export_as_json(self):
-        """Export as pianovision JSON through file dialog."""
-        self.playing = False
-        file_path = filedialog.asksaveasfilename(
-            title="Export as Pianovision JSON",
-            filetypes=[
-                ("JSON files", "*.json"),
-                ("All files", "*.*")
-            ],
-            defaultextension=".json",
-            initialdir=Path(self.current_file_path).parent if self.current_file_path else None
-        )
-        
-        if file_path:
-            self.export_json(file_path)
-        
-        self.menu_open = None
     
     def draw_settings_dropdown(self):
         """Draw the Settings dropdown menu."""
@@ -1596,6 +1506,14 @@ class PianoVisualizer:
                 right_score = stream.Score()
                 right_part = stream.Part()
                 
+                # Get tempo for time conversion
+                tempo_bpm = 120
+                if self.musicxml_score:
+                    tempo_mark = self.musicxml_score.flatten().getElementsByClass('MetronomeMark')
+                    if tempo_mark:
+                        tempo_bpm = tempo_mark[0].number
+                seconds_per_quarter = 60.0 / tempo_bpm
+                
                 # Sort notes by time and hand
                 left_notes = []
                 right_notes = []
@@ -1604,8 +1522,9 @@ class PianoVisualizer:
                 for note in sorted(self.notes, key=lambda n: n.time):
                     hand = self.get_note_hand(note)
                     m_note = m21note.Note(note.midi)
-                    m_note.offset = note.time
-                    m_note.quarterLength = note.duration * 2  # Approximate conversion
+                    # Convert seconds to quarter notes
+                    m_note.offset = note.time / seconds_per_quarter
+                    m_note.quarterLength = note.duration / seconds_per_quarter
                     
                     if hand == 'left':
                         left_notes.append((note, m_note))
@@ -1643,16 +1562,40 @@ class PianoVisualizer:
                     
                     self.progress_percent = 50
                     
-                    # Apply fingering to our notes
-                    for i, (orig_note, _) in enumerate(left_notes):
-                        if i < len(left_hand.noteseq):
-                            finger = left_hand.noteseq[i].fingering
+                    # Check if note count matches (scorereader might split/merge notes)
+                    if len(left_hand.noteseq) != len(left_notes):
+                        print(f"   ⚠️ Warning: scorereader returned {len(left_hand.noteseq)} notes, expected {len(left_notes)}")
+                        print(f"   Notes may have been split or merged - using best-match assignment")
+                    
+                    # Apply fingering to our notes using time-based matching
+                    assigned_this_hand = 0
+                    for orig_note, m_note in left_notes:
+                        # Find the closest matching note in the processed sequence by offset
+                        best_match_idx = None
+                        min_time_diff = float('inf')
+                        
+                        for i, seq_note in enumerate(left_hand.noteseq):
+                            # Convert back to seconds for comparison
+                            seq_time = seq_note.time * seconds_per_quarter
+                            time_diff = abs(seq_time - orig_note.time)
+                            
+                            # Match if same pitch and very close time (within 0.01 seconds)
+                            if seq_note.pitch == orig_note.midi and time_diff < min_time_diff and time_diff < 0.01:
+                                min_time_diff = time_diff
+                                best_match_idx = i
+                        
+                        if best_match_idx is not None:
+                            finger = left_hand.noteseq[best_match_idx].fingering
                             if finger and 1 <= finger <= 5:
                                 note_key = (orig_note.midi, orig_note.time)
-                                self.note_finger_assignments[note_key] = finger
-                                orig_note.finger = finger
-                                assigned_count += 1
-                    print(f"   Assigned {assigned_count} fingers")
+                                # Only assign if not already assigned (avoid duplicates)
+                                if note_key not in self.note_finger_assignments:
+                                    self.note_finger_assignments[note_key] = finger
+                                    orig_note.finger = finger
+                                    assigned_count += 1
+                                    assigned_this_hand += 1
+                    
+                    print(f"   Assigned {assigned_this_hand} fingers")
                 
                 if right_notes:
                     self.progress_message = f"Processing RIGHT hand ({len(right_notes)} notes)..."
@@ -1671,17 +1614,39 @@ class PianoVisualizer:
                     
                     self.progress_percent = 90
                     
-                    # Apply fingering to our notes
+                    # Check if note count matches
+                    if len(right_hand.noteseq) != len(right_notes):
+                        print(f"   ⚠️ Warning: scorereader returned {len(right_hand.noteseq)} notes, expected {len(right_notes)}")
+                        print(f"   Notes may have been split or merged - using best-match assignment")
+                    
+                    # Apply fingering to our notes using time-based matching
                     right_assigned = 0
-                    for i, (orig_note, _) in enumerate(right_notes):
-                        if i < len(right_hand.noteseq):
-                            finger = right_hand.noteseq[i].fingering
+                    for orig_note, m_note in right_notes:
+                        # Find the closest matching note in the processed sequence by offset
+                        best_match_idx = None
+                        min_time_diff = float('inf')
+                        
+                        for i, seq_note in enumerate(right_hand.noteseq):
+                            # Convert back to seconds for comparison
+                            seq_time = seq_note.time * seconds_per_quarter
+                            time_diff = abs(seq_time - orig_note.time)
+                            
+                            # Match if same pitch and very close time (within 0.01 seconds)
+                            if seq_note.pitch == orig_note.midi and time_diff < min_time_diff and time_diff < 0.01:
+                                min_time_diff = time_diff
+                                best_match_idx = i
+                        
+                        if best_match_idx is not None:
+                            finger = right_hand.noteseq[best_match_idx].fingering
                             if finger and 1 <= finger <= 5:
                                 note_key = (orig_note.midi, orig_note.time)
-                                self.note_finger_assignments[note_key] = finger
-                                orig_note.finger = finger
-                                assigned_count += 1
-                                right_assigned += 1
+                                # Only assign if not already assigned (avoid duplicates)
+                                if note_key not in self.note_finger_assignments:
+                                    self.note_finger_assignments[note_key] = finger
+                                    orig_note.finger = finger
+                                    assigned_count += 1
+                                    right_assigned += 1
+                    
                     print(f"   Assigned {right_assigned} fingers")
                 
                 self.progress_percent = 100
@@ -2081,27 +2046,80 @@ class PianoVisualizer:
                         else:
                             self.menu_open = None
                     else:
-                        # Start drag selection or single note selection
-                        clicked_note = self.get_note_at_pos(mouse_pos)
-                        if clicked_note and clicked_note[0] not in self.selected_notes:
-                            # Single note selection
-                            self.selected_notes = [clicked_note[0]]
-                        elif not clicked_note:
-                            # Start drag selection
-                            self.drag_selecting = True
-                            self.drag_start_pos = mouse_pos
-                            self.drag_current_pos = mouse_pos
-                            self.selected_notes = []
+                        # First, check if clicking near right edge of a note for resizing
+                        resize_detected = False
+                        for note, note_rect in getattr(self, 'clickable_notes', []):
+                            # Check if clicking within 10 pixels of right edge
+                            if note_rect.right - 10 <= mouse_pos[0] <= note_rect.right and note_rect.collidepoint(mouse_pos):
+                                self.save_state(f"Resize note duration")  # Save state BEFORE changing
+                                self.resizing_note = note
+                                self.resize_edge = 'right'
+                                self.original_note_duration = note.duration
+                                if note not in self.selected_notes:
+                                    self.selected_notes = [note]
+                                resize_detected = True
+                                break
+                        
+                        if not resize_detected:
+                            # Check if clicking on a note to drag or select
+                            clicked_note = self.get_note_at_pos(mouse_pos)
+                            if clicked_note:
+                                note, note_rect = clicked_note
+                                # Save state BEFORE starting to drag
+                                self.save_state(f"Move note")
+                                # Start dragging the note
+                                self.dragging_note = note
+                                self.drag_offset_x = mouse_pos[0] - note_rect.x
+                                self.drag_offset_y = mouse_pos[1] - note_rect.y
+                                self.original_note_time = note.time
+                                self.original_note_midi = note.midi
+                                # Select this note if not already selected
+                                if note not in self.selected_notes:
+                                    self.selected_notes = [note]
+                            else:
+                                # Start drag selection
+                                self.drag_selecting = True
+                                self.drag_start_pos = mouse_pos
+                                self.drag_current_pos = mouse_pos
+                                self.selected_notes = []
             
             elif event.type == pygame.MOUSEMOTION:
                 mouse_pos = event.pos
                 
+                # Resize note duration
+                if self.resizing_note:
+                    # Calculate new duration based on horizontal mouse movement
+                    note = self.resizing_note
+                    new_x = mouse_pos[0]
+                    note_start_x = TIMELINE_X + (note.time - self.current_time) * self.scroll_speed
+                    new_width = max(10, new_x - note_start_x)  # Minimum 10 pixels
+                    new_duration = max(0.05, new_width / self.scroll_speed)  # Minimum 0.05 seconds
+                    note.duration = new_duration
+                
+                # Drag note
+                elif self.dragging_note:
+                    # Calculate new position
+                    note_x = mouse_pos[0] - self.drag_offset_x
+                    note_y = mouse_pos[1] - self.drag_offset_y
+                    
+                    # Convert X to time (relative to timeline)
+                    time_offset = (note_x - TIMELINE_X) / self.scroll_speed
+                    new_time = self.current_time + time_offset
+                    new_time = max(0, new_time)  # Don't allow negative time
+                    
+                    # Convert Y to MIDI note
+                    new_midi = self.get_midi_at_y(note_y + self.key_height // 2)
+                    
+                    # Update note position
+                    self.dragging_note.time = new_time
+                    self.dragging_note.midi = new_midi
+                
                 # Update drag selection
-                if self.drag_selecting:
+                elif self.drag_selecting:
                     self.drag_current_pos = mouse_pos
                 
                 # Drag progress bar
-                if self.dragging_progress and self.progress_bar_rect:
+                elif self.dragging_progress and self.progress_bar_rect:
                     bar_x = self.progress_bar_rect.x
                     bar_width = self.progress_bar_rect.width
                     relative_x = mouse_pos[0] - bar_x
@@ -2114,8 +2132,34 @@ class PianoVisualizer:
             
             elif event.type == pygame.MOUSEBUTTONUP:
                 if event.button == 1:
+                    # Finalize note resizing
+                    if self.resizing_note:
+                        if self.resizing_note.duration != self.original_note_duration:
+                            print(f"Resized note duration: {self.original_note_duration:.3f}s → {self.resizing_note.duration:.3f}s")
+                        self.resizing_note = None
+                        self.resize_edge = None
+                    
+                    # Finalize note dragging
+                    elif self.dragging_note:
+                        # Update metadata dictionaries with new note position
+                        old_key = (self.original_note_midi, self.original_note_time)
+                        new_key = (self.dragging_note.midi, self.dragging_note.time)
+                        
+                        # Move hand override if it exists
+                        if old_key in self.note_hand_overrides:
+                            hand = self.note_hand_overrides.pop(old_key)
+                            self.note_hand_overrides[new_key] = hand
+                        
+                        # Move finger assignment if it exists
+                        if old_key in self.note_finger_assignments:
+                            finger = self.note_finger_assignments.pop(old_key)
+                            self.note_finger_assignments[new_key] = finger
+                        
+                        print(f"Moved note from {midi_to_note_name(self.original_note_midi)} at {self.original_note_time:.2f}s to {midi_to_note_name(self.dragging_note.midi)} at {self.dragging_note.time:.2f}s")
+                        self.dragging_note = None
+                    
                     # Finalize drag selection
-                    if self.drag_selecting:
+                    elif self.drag_selecting:
                         self.drag_selecting = False
                         # Select all notes in rectangle
                         if self.drag_start_pos and self.drag_current_pos:
@@ -2139,6 +2183,7 @@ class PianoVisualizer:
                 if self.selected_notes:
                     if event.key == pygame.K_l:
                         # Assign all selected to left hand
+                        self.save_state("Assign left hand")
                         for note in self.selected_notes:
                             note_key = (note.midi, note.time)
                             self.note_hand_overrides[note_key] = 'left'
@@ -2146,6 +2191,7 @@ class PianoVisualizer:
                         handled = True
                     elif event.key == pygame.K_r:
                         # Assign all selected to right hand
+                        self.save_state("Assign right hand")
                         for note in self.selected_notes:
                             note_key = (note.midi, note.time)
                             self.note_hand_overrides[note_key] = 'right'
@@ -2153,6 +2199,7 @@ class PianoVisualizer:
                         handled = True
                     elif event.key == pygame.K_d:
                         # Clear hand overrides
+                        self.save_state("Clear hand overrides")
                         for note in self.selected_notes:
                             note_key = (note.midi, note.time)
                             if note_key in self.note_hand_overrides:
@@ -2164,9 +2211,27 @@ class PianoVisualizer:
                         # Deselect all
                         self.selected_notes = []
                         handled = True
+                    elif event.key in [pygame.K_DELETE, pygame.K_BACKSPACE]:
+                        # Delete selected notes
+                        self.save_state("Delete notes")
+                        for note in self.selected_notes:
+                            # Remove from notes list
+                            if note in self.notes:
+                                self.notes.remove(note)
+                            
+                            # Remove from metadata dictionaries
+                            note_key = (note.midi, note.time)
+                            if note_key in self.note_hand_overrides:
+                                del self.note_hand_overrides[note_key]
+                            if note_key in self.note_finger_assignments:
+                                del self.note_finger_assignments[note_key]
+                        
+                        print(f"Deleted {len(self.selected_notes)} note(s)")
+                        self.selected_notes = []
+                        handled = True
                     elif event.key in [pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5,
                                        pygame.K_KP1, pygame.K_KP2, pygame.K_KP3, pygame.K_KP4, pygame.K_KP5]:
-                        # Assign finger (1-5) - support both regular and numpad keys
+                        # Assign finger (1-5) to all selected notes - support both regular and numpad keys
                         # Map numpad keys to their number values
                         numpad_map = {
                             pygame.K_KP1: 1, pygame.K_KP2: 2, pygame.K_KP3: 3,
@@ -2176,16 +2241,23 @@ class PianoVisualizer:
                             finger = numpad_map[event.key]
                         else:
                             finger = event.key - pygame.K_0  # Regular number key
-                        self.note_finger_assignments[note_key] = finger
-                        note.finger = finger  # Also update the note object
-                        print(f"Assigned finger {finger} to note {midi_to_note_name(note.midi)} at {note.time:.2f}s")
+                        
+                        self.save_state(f"Assign finger {finger}")
+                        for note in self.selected_notes:
+                            note_key = (note.midi, note.time)
+                            self.note_finger_assignments[note_key] = finger
+                            note.finger = finger  # Also update the note object
+                        print(f"Assigned finger {finger} to {len(self.selected_notes)} note(s)")
                         handled = True
                     elif event.key in [pygame.K_0, pygame.K_KP0]:
-                        # Clear finger assignment - support both regular 0 and numpad 0
-                        if note_key in self.note_finger_assignments:
-                            del self.note_finger_assignments[note_key]
-                        note.finger = None  # Also clear from note object
-                        print(f"Cleared finger assignment for note {midi_to_note_name(note.midi)} at {note.time:.2f}s")
+                        # Clear finger assignment for all selected notes - support both regular 0 and numpad 0
+                        self.save_state("Clear finger assignments")
+                        for note in self.selected_notes:
+                            note_key = (note.midi, note.time)
+                            if note_key in self.note_finger_assignments:
+                                del self.note_finger_assignments[note_key]
+                            note.finger = None  # Also clear from note object
+                        print(f"Cleared finger assignment for {len(self.selected_notes)} note(s)")
                         handled = True
                     elif event.key == pygame.K_ESCAPE:
                         self.selected_note = None
@@ -2193,7 +2265,14 @@ class PianoVisualizer:
                 
                 # Only handle global keys if note-specific keys weren't handled
                 if not handled:
-                    if event.key == pygame.K_ESCAPE:
+                    # Check for Ctrl+Z (undo) and Ctrl+Y (redo)
+                    if event.key == pygame.K_z and (event.mod & pygame.KMOD_CTRL):
+                        self.undo()
+                        handled = True
+                    elif event.key == pygame.K_y and (event.mod & pygame.KMOD_CTRL):
+                        self.redo()
+                        handled = True
+                    elif event.key == pygame.K_ESCAPE:
                         if self.menu_open:
                             self.menu_open = None
                         else:

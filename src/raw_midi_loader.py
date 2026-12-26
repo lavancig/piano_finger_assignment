@@ -2,6 +2,34 @@
 Raw MIDI loader that preserves exact note timings without quantization.
 """
 
+
+def _read_tempo_map(mid):
+    """
+    Collect tempo changes from all tracks.
+    
+    Returns:
+        list of (tick, seconds, tempo): each tempo applies from its tick onwards
+    """
+    import mido
+    
+    changes = {0: 500000}  # MIDI default: 120 BPM
+    for track in mid.tracks:
+        tick = 0
+        for msg in track:
+            tick += msg.time
+            if msg.type == 'set_tempo':
+                changes[tick] = msg.tempo
+    
+    tempo_map = []
+    for tick in sorted(changes):
+        seconds = 0.0
+        if tempo_map:
+            last_tick, last_seconds, last_tempo = tempo_map[-1]
+            seconds = last_seconds + mido.tick2second(tick - last_tick, mid.ticks_per_beat, last_tempo)
+        tempo_map.append((tick, seconds, changes[tick]))
+    return tempo_map
+
+
 def load_midi_with_exact_timings(file_path):
     """
     Load MIDI file with exact note timings (no quantization).
@@ -12,10 +40,11 @@ def load_midi_with_exact_timings(file_path):
     Returns:
         tuple: (notes_list, tempo_bpm, total_duration)
             notes_list: List of dicts with {midi, time, duration, velocity, track}
-            tempo_bpm: Tempo in BPM
+            tempo_bpm: Tempo in BPM at the start of the file
             total_duration: Total song duration in seconds
     """
     try:
+        from bisect import bisect_right
         import mido
     except ImportError:
         print("⚠️ mido library not available. Install with: pip install mido")
@@ -25,17 +54,15 @@ def load_midi_with_exact_timings(file_path):
         mid = mido.MidiFile(file_path)
         
         # Calculate tempo
-        tempo = 500000  # Default 120 BPM (500000 microseconds per beat)
-        for track in mid.tracks:
-            for msg in track:
-                if msg.type == 'set_tempo':
-                    tempo = msg.tempo
-                    break
-            if tempo != 500000:
-                break
+        tempo_map = _read_tempo_map(mid)
+        change_ticks = [change[0] for change in tempo_map]
         
-        bpm = 60000000 / tempo
-        print(f"  Tempo: {bpm:.1f} BPM")
+        def to_seconds(tick):
+            start_tick, start_seconds, tempo = tempo_map[bisect_right(change_ticks, tick) - 1]
+            return start_seconds + mido.tick2second(tick - start_tick, mid.ticks_per_beat, tempo)
+        
+        bpm = 60000000 / tempo_map[0][2]
+        print(f"  Tempo: {bpm:.1f} BPM ({len(tempo_map) - 1} tempo changes)")
         print(f"  Ticks per beat: {mid.ticks_per_beat}")
         
         # Track note on/off for each MIDI note
@@ -46,7 +73,7 @@ def load_midi_with_exact_timings(file_path):
             current_time = 0
             for msg in track:
                 current_time += msg.time
-                time_seconds = mido.tick2second(current_time, mid.ticks_per_beat, tempo)
+                time_seconds = to_seconds(current_time)
                 
                 if msg.type == 'note_on' and msg.velocity > 0:
                     # Note starts

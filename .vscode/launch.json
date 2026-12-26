@@ -17,7 +17,7 @@
             "name": "Python: Debug MIDI Notes",
             "type": "debugpy",
             "request": "launch",
-            "program": "${workspaceFolder}/debug_midi_notes.py",
+            "program": "${workspaceFolder}/test/debug_midi_notes.py",
             "args": [
                 "${workspaceFolder}/legacy/midi2pianovision/data/Comptine d`un autre ete - Yann Tiersen.mid"
             ],

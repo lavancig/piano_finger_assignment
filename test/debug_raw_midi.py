@@ -3,14 +3,11 @@ Debug script to check raw MIDI note timings using mido.
 """
 
 import sys
+from pathlib import Path
 
-try:
-    import mido
-except ImportError:
-    print("Installing mido...")
-    import subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "mido"])
-    import mido
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from src.raw_midi_loader import load_midi_with_exact_timings
 
 if len(sys.argv) < 2:
     print("Usage: python debug_raw_midi.py <midi_file>")
@@ -19,50 +16,17 @@ if len(sys.argv) < 2:
 midi_file = sys.argv[1]
 
 print(f"Loading MIDI file: {midi_file}")
-mid = mido.MidiFile(midi_file)
+notes, _, _ = load_midi_with_exact_timings(midi_file)
+if notes is None:
+    sys.exit(1)
 
-print(f"Ticks per beat: {mid.ticks_per_beat}")
-print(f"Number of tracks: {len(mid.tracks)}")
-
-# Calculate tempo
-tempo = 500000  # Default 120 BPM
-for track in mid.tracks:
-    for msg in track:
-        if msg.type == 'set_tempo':
-            tempo = msg.tempo
-            break
-
-bpm = 60000000 / tempo
-print(f"Tempo: {bpm:.1f} BPM")
-
-# Track note on/off for each MIDI note
-active_notes = {}  # {(track_idx, note): note_on_time}
-all_notes = []
-
-current_time = 0
-for track_idx, track in enumerate(mid.tracks):
-    current_time = 0
-    for msg in track:
-        current_time += msg.time
-        time_seconds = mido.tick2second(current_time, mid.ticks_per_beat, tempo)
-        
-        if msg.type == 'note_on' and msg.velocity > 0:
-            # Note starts
-            active_notes[(track_idx, msg.note)] = time_seconds
-        elif msg.type == 'note_off' or (msg.type == 'note_on' and msg.velocity == 0):
-            # Note ends
-            key = (track_idx, msg.note)
-            if key in active_notes:
-                start_time = active_notes[key]
-                duration = time_seconds - start_time
-                all_notes.append({
-                    'track': track_idx,
-                    'midi': msg.note,
-                    'start': start_time,
-                    'end': time_seconds,
-                    'duration': duration
-                })
-                del active_notes[key]
+all_notes = [{
+    'track': n['track'],
+    'midi': n['midi'],
+    'start': n['time'],
+    'end': n['time'] + n['duration'],
+    'duration': n['duration']
+} for n in notes]
 
 # Filter G4 and F4 notes around 14 seconds
 print("\n=== G4 (MIDI 67) and F4 (MIDI 65) notes around 14 seconds ===\n")

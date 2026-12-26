@@ -1482,16 +1482,7 @@ class PianoVisualizer:
         # Define the background task
         def assign_fingers_task():
             try:
-                import sys
-                import os
-                # Add the pianoplayer library to the path
-                lib_path = os.path.join(os.path.dirname(__file__), 'lib', 'finger_assignment')
-                if lib_path not in sys.path:
-                    sys.path.insert(0, lib_path)
-                
-                from music21 import stream, note as m21note
-                from pianoplayer.hand import Hand
-                from pianoplayer import scorereader
+                from src.pianoplayer_fingering import suggest_fingers
                 
                 print("=" * 50)
                 print("AUTOMATIC FINGER ASSIGNMENT (PianoPlayer)")
@@ -1499,12 +1490,6 @@ class PianoVisualizer:
                 
                 self.progress_message = "Analyzing notes..."
                 self.progress_percent = 5
-                
-                # Create separate scores for left and right hand
-                left_score = stream.Score()
-                left_part = stream.Part()
-                right_score = stream.Score()
-                right_part = stream.Part()
                 
                 # Get tempo for time conversion
                 tempo_bpm = 120
@@ -1521,26 +1506,15 @@ class PianoVisualizer:
                 print("📊 Analyzing notes by hand...")
                 for note in sorted(self.notes, key=lambda n: n.time):
                     hand = self.get_note_hand(note)
-                    m_note = m21note.Note(note.midi)
-                    # Convert seconds to quarter notes
-                    m_note.offset = note.time / seconds_per_quarter
-                    m_note.quarterLength = note.duration / seconds_per_quarter
-                    
                     if hand == 'left':
-                        left_notes.append((note, m_note))
-                        left_part.append(m_note)
+                        left_notes.append(note)
                     else:  # right or None defaults to right
-                        right_notes.append((note, m_note))
-                        right_part.append(m_note)
+                        right_notes.append(note)
                 
                 print(f"   Left hand: {len(left_notes)} notes")
                 print(f"   Right hand: {len(right_notes)} notes")
                 
                 self.progress_percent = 10
-                
-                # Add parts to scores
-                left_score.append(left_part)
-                right_score.append(right_part)
                 
                 # Generate fingering for each hand
                 assigned_count = 0
@@ -1553,47 +1527,22 @@ class PianoVisualizer:
                     print(f"   Hand size: {hand_size}")
                     print(f"   Search depth: {depth}")
                     print("   This may take a moment - calculating optimal fingering...")
-                    left_noteseq = scorereader.reader(left_score, beam=0)
-                    left_hand = Hand(left_noteseq, side="left", size=hand_size)
-                    left_hand.depth = depth  # Set search depth
-                    left_hand.verbose = False  # Suppress verbose output
-                    left_hand.generate()
+                    suggestions = suggest_fingers(
+                        left_notes, "left", hand_size, depth, seconds_per_quarter)
                     print("   ✓ Left hand processing complete!")
                     
                     self.progress_percent = 50
                     
-                    # Check if note count matches (scorereader might split/merge notes)
-                    if len(left_hand.noteseq) != len(left_notes):
-                        print(f"   ⚠️ Warning: scorereader returned {len(left_hand.noteseq)} notes, expected {len(left_notes)}")
-                        print(f"   Notes may have been split or merged - using best-match assignment")
-                    
-                    # Apply fingering to our notes using time-based matching
+                    # Apply fingering to our notes
                     assigned_this_hand = 0
-                    for orig_note, m_note in left_notes:
-                        # Find the closest matching note in the processed sequence by offset
-                        best_match_idx = None
-                        min_time_diff = float('inf')
-                        
-                        for i, seq_note in enumerate(left_hand.noteseq):
-                            # Convert back to seconds for comparison
-                            seq_time = seq_note.time * seconds_per_quarter
-                            time_diff = abs(seq_time - orig_note.time)
-                            
-                            # Match if same pitch and very close time (within 0.01 seconds)
-                            if seq_note.pitch == orig_note.midi and time_diff < min_time_diff and time_diff < 0.01:
-                                min_time_diff = time_diff
-                                best_match_idx = i
-                        
-                        if best_match_idx is not None:
-                            finger = left_hand.noteseq[best_match_idx].fingering
-                            if finger and 1 <= finger <= 5:
-                                note_key = (orig_note.midi, orig_note.time)
-                                # Only assign if not already assigned (avoid duplicates)
-                                if note_key not in self.note_finger_assignments:
-                                    self.note_finger_assignments[note_key] = finger
-                                    orig_note.finger = finger
-                                    assigned_count += 1
-                                    assigned_this_hand += 1
+                    for orig_note, finger in suggestions:
+                        note_key = (orig_note.midi, orig_note.time)
+                        # Only assign if not already assigned (avoid duplicates)
+                        if note_key not in self.note_finger_assignments:
+                            self.note_finger_assignments[note_key] = finger
+                            orig_note.finger = finger
+                            assigned_count += 1
+                            assigned_this_hand += 1
                     
                     print(f"   Assigned {assigned_this_hand} fingers")
                 
@@ -1605,47 +1554,22 @@ class PianoVisualizer:
                     print(f"   Hand size: {hand_size}")
                     print(f"   Search depth: {depth}")
                     print("   This may take a moment - calculating optimal fingering...")
-                    right_noteseq = scorereader.reader(right_score, beam=0)
-                    right_hand = Hand(right_noteseq, side="right", size=hand_size)
-                    right_hand.depth = depth  # Set search depth
-                    right_hand.verbose = False  # Suppress verbose output
-                    right_hand.generate()
+                    suggestions = suggest_fingers(
+                        right_notes, "right", hand_size, depth, seconds_per_quarter)
                     print("   ✓ Right hand processing complete!")
                     
                     self.progress_percent = 90
                     
-                    # Check if note count matches
-                    if len(right_hand.noteseq) != len(right_notes):
-                        print(f"   ⚠️ Warning: scorereader returned {len(right_hand.noteseq)} notes, expected {len(right_notes)}")
-                        print(f"   Notes may have been split or merged - using best-match assignment")
-                    
-                    # Apply fingering to our notes using time-based matching
+                    # Apply fingering to our notes
                     right_assigned = 0
-                    for orig_note, m_note in right_notes:
-                        # Find the closest matching note in the processed sequence by offset
-                        best_match_idx = None
-                        min_time_diff = float('inf')
-                        
-                        for i, seq_note in enumerate(right_hand.noteseq):
-                            # Convert back to seconds for comparison
-                            seq_time = seq_note.time * seconds_per_quarter
-                            time_diff = abs(seq_time - orig_note.time)
-                            
-                            # Match if same pitch and very close time (within 0.01 seconds)
-                            if seq_note.pitch == orig_note.midi and time_diff < min_time_diff and time_diff < 0.01:
-                                min_time_diff = time_diff
-                                best_match_idx = i
-                        
-                        if best_match_idx is not None:
-                            finger = right_hand.noteseq[best_match_idx].fingering
-                            if finger and 1 <= finger <= 5:
-                                note_key = (orig_note.midi, orig_note.time)
-                                # Only assign if not already assigned (avoid duplicates)
-                                if note_key not in self.note_finger_assignments:
-                                    self.note_finger_assignments[note_key] = finger
-                                    orig_note.finger = finger
-                                    assigned_count += 1
-                                    right_assigned += 1
+                    for orig_note, finger in suggestions:
+                        note_key = (orig_note.midi, orig_note.time)
+                        # Only assign if not already assigned (avoid duplicates)
+                        if note_key not in self.note_finger_assignments:
+                            self.note_finger_assignments[note_key] = finger
+                            orig_note.finger = finger
+                            assigned_count += 1
+                            right_assigned += 1
                     
                     print(f"   Assigned {right_assigned} fingers")
                 

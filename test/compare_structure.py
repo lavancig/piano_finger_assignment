@@ -1,4 +1,4 @@
-import json
+rt json
 
 orig = json.load(open('data/orig.json'))
 test = json.load(open('data/test.json'))

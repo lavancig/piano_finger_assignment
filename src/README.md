@@ -31,6 +31,54 @@ musicxml_to_pianovision_json(score, divider_keyframes=None,
 ```
 Converts music21 Score to pianovision JSON format, preserving custom metadata.
 
+### `video_notes.py`, `video_fingers.py`, `note_writer.py`
+
+Read notes, timing and fingering from a falling-notes piano video. Run them with:
+
+```bash
+python video_to_notes.py data/videoplayback.mp4
+```
+
+This writes `videoplayback_notes.json` (opens in `piano_visualizer.py`) and
+`videoplayback_notes.csv` next to the video.
+
+- `video_notes.py` finds the keyboard and reads the falling bars.
+- `video_fingers.py` finds the hands with MediaPipe and matches fingertips to keys.
+  The hand model (8 MB) is downloaded to `models/` on first use.
+- `note_writer.py` writes the output files.
+
+Each note has a `fingerSource`. `video` means a fingertip was seen at the key.
+`inferred` means the finger was chosen from the surrounding notes. Check notes with
+a low `fingerConfidence` first.
+
+The video must show a full, front-on keyboard with bars that fall at a constant
+speed. Loudness is not read; every note gets the velocity 0.8.
+
+### `video_overlay.py`
+
+Draws the detected notes and fingers on top of the video, to check the detection:
+
+```bash
+python overlay_notes.py data/videoplayback.mp4
+python overlay_notes.py data/videoplayback.mp4 --start 17 --end 30 --speed 0.5
+```
+
+This writes `videoplayback_overlay.mp4` and lists the notes with a doubtful finger.
+Run `python overlay_notes.py --help` for the meaning of the colours and all options.
+
+### `pianoplayer_fingering.py`
+
+Gives finger suggestions from the PianoPlayer library in `lib/finger_assignment`.
+`piano_visualizer.py` uses it for the PianoPlayer method.
+
+### Tests
+
+```bash
+python -m unittest discover -s test
+```
+
+Tests that need sample files in `data/` are skipped when those files are missing.
+
 ## Usage
 
 ```python

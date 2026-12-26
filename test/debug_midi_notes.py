@@ -4,6 +4,9 @@ Debug script to check MIDI note timings.
 
 from music21 import converter
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 if len(sys.argv) < 2:
     print("Usage: python debug_midi_notes.py <midi_file>")

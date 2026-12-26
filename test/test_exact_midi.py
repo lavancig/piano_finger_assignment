@@ -1,12 +1,26 @@
+"""Check that a real MIDI file loads with exact, unrounded timings."""
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 from src.midi_loader import load_midi
 
-notes, tempo = load_midi('legacy/midi2pianovision/data/Comptine d`un autre ete - Yann Tiersen.mid')
+SAMPLE = ROOT / "data" / "Comptine d`un autre ete - Yann Tiersen.mid"
 
-if notes:
-    g4_notes = [n for n in notes if n['midi'] == 67 and 13 <= n['time'] <= 15]
-    print('\nG4 notes around 14s with exact timings:')
-    for n in g4_notes:
-        print(f"  {n['time']:.3f}s - {n['time'] + n['duration']:.3f}s (duration: {n['duration']:.3f}s)")
-    
-    print('\nAt 14.05s:', 'G4 active' if any(n['time'] <= 14.05 < n['time'] + n['duration'] for n in g4_notes) else 'No G4')
-    print('At 14.1s:', 'G4 active' if any(n['time'] <= 14.1 < n['time'] + n['duration'] for n in g4_notes) else 'No G4')
+
+@unittest.skipUnless(SAMPLE.exists(), "sample MIDI file is missing")
+class ExactMidiTest(unittest.TestCase):
+    def test_sample_file(self):
+        notes, tempo = load_midi(str(SAMPLE))
+        self.assertAlmostEqual(tempo, 140, places=1)
+        self.assertEqual(len(notes), 1065)
+        # At 140 BPM an eighth note lasts 60 / 140 / 2 seconds.
+        self.assertAlmostEqual(notes[2]["time"], 60 / 140 / 2, places=4)
+        self.assertAlmostEqual(notes[2]["duration"], 60 / 140 / 2, places=4)
+
+
+if __name__ == "__main__":
+    unittest.main()

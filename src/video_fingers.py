@@ -31,6 +31,7 @@ HOLD_SECONDS = 0.5    # also look at the hand this long while the key is held
 MAX_COST = 6.0        # limit for one note, so one bad frame cannot dominate
 TIP_SPREAD = 0.45     # expected fingertip error, in white key widths
 CHORD_GAP = 0.05      # notes this close together (seconds) are one chord
+RULED_OUT = 1000.0    # cost of any other finger when a person confirmed one
 
 
 def _load_model(path):
@@ -224,14 +225,17 @@ def _best_sequence(notes, cost, side):
     return fingers
 
 
-def assign_fingers(notes, tracks, keyboard, fps):
+def assign_fingers(notes, tracks, keyboard, fps, fixed=None):
     """Add hand, finger, fingerSource and fingerConfidence to each note.
 
     fingerSource is "video" when a fingertip was seen at the key, and "inferred"
     when the choice rests on the surrounding notes. fingerConfidence (0-1) compares
     the chosen finger with the other fingers in the picture.
+    fixed: {note index: finger} confirmed by a person. These get the source
+    "confirmed", and the notes around them are chosen to fit.
     Returns False and leaves the notes unchanged when no hands were found.
     """
+    fixed = fixed or {}
     distance, short = _tip_distances(notes, tracks, keyboard, fps)
     hands = _choose_hands(notes, distance)
     if hands is None:
@@ -251,6 +255,10 @@ def assign_fingers(notes, tracks, keyboard, fps):
         for _ in range(2):
             cost = np.minimum(((d - bias) / TIP_SPREAD) ** 2 / 2 + reach, MAX_COST)
             cost[unseen] = usual[unseen]
+            for j, i in enumerate(index):
+                if i in fixed:
+                    cost[j] = RULED_OUT
+                    cost[j, fixed[i] - 1] = 0
             fingers = _best_sequence(own, cost, side)
             for j in np.flatnonzero(unseen):
                 same = fingers[(pitch == pitch[j]) & ~unseen]
@@ -262,6 +270,10 @@ def assign_fingers(notes, tracks, keyboard, fps):
                 if len(errors) >= 10:
                     bias[f] = np.clip(np.median(errors), -0.5, 0.5)
         for j, note in enumerate(own):
+            if index[j] in fixed:
+                note.update(hand=HANDS[side], finger=fixed[index[j]],
+                            fingerSource="confirmed", fingerConfidence=1.0)
+                continue
             weight = np.exp(-cost[j])
             f = fingers[j] - 1
             near = not np.isnan(d[j, f]) and abs(d[j, f] - bias[f]) < 1.0

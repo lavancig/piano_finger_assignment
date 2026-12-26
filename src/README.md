@@ -66,6 +66,24 @@ python overlay_notes.py data/videoplayback.mp4 --start 17 --end 30 --speed 0.5
 This writes `videoplayback_overlay.mp4` and lists the notes with a doubtful finger.
 Run `python overlay_notes.py --help` for the meaning of the colours and all options.
 
+### `review.py`, `corrections.py`
+
+Go through the doubtful fingers one by one and confirm or correct them:
+
+```bash
+python review_notes.py data/videoplayback.mp4
+python review_notes.py data/videoplayback.mp4 --at 118.4
+```
+
+A window repeats each note in slow motion. Press 1 to 5 to set the finger, Enter to
+accept the suggestion, or Space to skip. `--at` opens the notes at a given time, also
+when they are not marked as doubtful.
+
+Answers are kept in `videoplayback_corrections.csv`. `video_to_notes.py` uses them in
+later runs and gives these notes the `fingerSource` `confirmed`. The hands found in the
+video are kept in `videoplayback_hands.npz`, so the next review starts faster. That file
+can be deleted.
+
 ### `pianoplayer_fingering.py`
 
 Gives finger suggestions from the PianoPlayer library in `lib/finger_assignment`.

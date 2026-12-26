@@ -6,13 +6,15 @@ Usage:
     python video_to_notes.py input.mp4 -o output.json
 
 Writes a PianoVision JSON file (opens in piano_visualizer.py) and a CSV file with
-the same notes.
+the same notes. Fingers confirmed with review_notes.py are used when the file
+<video name>_corrections.csv exists.
 """
 
 import argparse
 import sys
 from pathlib import Path
 
+from src.corrections import corrections_path, load_corrections, match_corrections
 from src.note_writer import write_csv, write_pianovision_json
 from src.video_fingers import assign_fingers, onset_frames, track_hands
 from src.video_notes import extract_notes
@@ -40,9 +42,15 @@ def main():
         if not args.no_fingers:
             print("Reading fingers...")
             tracks = track_hands(info, keyboard, onset_frames(notes, info.fps))
-            if assign_fingers(notes, tracks, keyboard, info.fps):
+            fixed, unmatched = match_corrections(
+                load_corrections(corrections_path(args.video)), notes)
+            if assign_fingers(notes, tracks, keyboard, info.fps, fixed):
                 seen = sum(n["fingerSource"] == "video" for n in notes)
-                print(f"  {seen} fingers seen in the video, {len(notes) - seen} inferred")
+                print(f"  {seen} fingers seen in the video, "
+                      f"{len(notes) - seen - len(fixed)} inferred, {len(fixed)} confirmed by you")
+                for time, midi, finger in unmatched:
+                    print(f"  No note found for the correction at {time:.2f} s "
+                          f"(MIDI {midi}, finger {finger})")
             else:
                 print("  No hands found. Notes are saved without fingers; "
                       "piano_visualizer.py can assign them.")
